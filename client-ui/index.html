@@ -22,6 +22,9 @@
       .job { background: #0d1628; border: 1px solid #273a5f; border-radius: 10px; padding: 14px; margin-top: 12px; }
       .auth { display: flex; gap: 12px; align-items: center; }
       .error { color: #ff8a8a; }
+      .coin-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+      .coin-block, .coin-transfer, .miner { background: #0d1628; border: 1px solid #273a5f; border-radius: 10px; padding: 12px; margin-top: 10px; overflow-wrap: anywhere; }
+      code { color: #9bdcff; }
     </style>
   </head>
   <body>
@@ -73,6 +76,38 @@
           </label>
           <button type="submit">Submit job</button>
         </form>
+      </section>
+
+      <section class="card" id="coinSection" style="margin-top: 32px;" hidden>
+        <h2>Orivane demo ledger</h2>
+        <p class="notice">Simulation only: ORI-SIM credits have no monetary value. The 12 miner agents are simulated participants; no mining computation or external blockchain is used.</p>
+        <p id="coinBalance" aria-live="polite"></p>
+        <p id="coinMessage" class="meta" aria-live="polite"></p>
+        <form id="coinTransferForm">
+          <label>
+            Recipient customer email
+            <input id="coinRecipient" type="email" required />
+          </label>
+          <label>
+            Amount (ORI-SIM)
+            <input id="coinAmount" type="number" min="0.0001" step="0.0001" required />
+          </label>
+          <button id="coinTransferButton" type="submit">Send demo credits</button>
+        </form>
+        <div class="coin-grid">
+          <div>
+            <h3>Recent blocks</h3>
+            <div id="coinBlocks"></div>
+          </div>
+          <div>
+            <h3>Recent transfers</h3>
+            <div id="coinTransfers"></div>
+          </div>
+          <div>
+            <h3>12 simulated miner agents</h3>
+            <div id="coinMiners"></div>
+          </div>
+        </div>
       </section>
 
       <section class="jobs" id="jobsSection" hidden>
@@ -140,6 +175,53 @@
         jobsContainer.replaceChildren(...cards);
       }
 
+      async function loadCoin() {
+        const ledger = await fetchJson(`${apiBase}/coin`);
+        document.getElementById('coinBalance').textContent =
+          `Balance: ${ledger.balance} ${ledger.symbol}`;
+
+        const blockCards = ledger.blocks.map((block) => {
+          const card = document.createElement('article');
+          card.className = 'coin-block';
+          const title = document.createElement('strong');
+          title.textContent = `Block ${block.height}`;
+          const details = document.createElement('p');
+          details.className = 'meta';
+          details.textContent = block.height === 0
+            ? 'Genesis demo-credit allocation'
+            : `Miner: ${ledger.miners.find((miner) => miner.id === block.miner_id)?.name || 'Unknown'}`;
+          const hash = document.createElement('code');
+          hash.textContent = block.block_hash;
+          card.append(title, details, hash);
+          return card;
+        });
+        document.getElementById('coinBlocks').replaceChildren(...blockCards);
+
+        const transferCards = ledger.transfers.map((transfer) => {
+          const card = document.createElement('article');
+          card.className = 'coin-transfer';
+          card.textContent =
+            `${transfer.direction === 'sent' ? 'Sent to' : 'Received from'} ${transfer.counterparty}: ${transfer.amount} ${ledger.symbol} (block ${transfer.block_height})`;
+          return card;
+        });
+        if (!transferCards.length) {
+          const empty = document.createElement('p');
+          empty.className = 'meta';
+          empty.textContent = 'No transfers yet.';
+          transferCards.push(empty);
+        }
+        document.getElementById('coinTransfers').replaceChildren(...transferCards);
+
+        const minerCards = ledger.miners.map((miner) => {
+          const card = document.createElement('div');
+          card.className = 'miner meta';
+          card.textContent = `${miner.name} — ${miner.status}`;
+          return card;
+        });
+        document.getElementById('coinMiners').replaceChildren(...minerCards);
+        document.getElementById('coinSection').hidden = false;
+      }
+
       document.getElementById('jobForm').addEventListener('submit', async (event) => {
         event.preventDefault();
 
@@ -166,6 +248,34 @@
         } catch (error) {
           message.className = 'error';
           message.textContent = `Unable to submit request: ${error.message}`;
+        }
+      });
+
+      document.getElementById('coinTransferForm').addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const button = document.getElementById('coinTransferButton');
+        const message = document.getElementById('coinMessage');
+        button.disabled = true;
+        message.className = 'meta';
+        message.textContent = 'Recording demo transfer...';
+        try {
+          const transfer = await fetchJson(`${apiBase}/coin/transfers`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              recipient_email: document.getElementById('coinRecipient').value,
+              amount: document.getElementById('coinAmount').value,
+            })
+          });
+          message.textContent =
+            `Transfer recorded in block ${transfer.block_height} by ${transfer.miner}.`;
+          document.getElementById('coinTransferForm').reset();
+          await loadCoin();
+        } catch (error) {
+          message.className = 'error';
+          message.textContent = `Unable to send demo credits: ${error.message}`;
+        } finally {
+          button.disabled = false;
         }
       });
 
@@ -206,12 +316,18 @@
           document.getElementById('logoutButton').hidden = false;
           document.getElementById('jobForm').hidden = false;
           document.getElementById('jobsSection').hidden = false;
+          document.getElementById('coinSection').hidden = false;
           await loadAgents();
           await loadJobs();
+          await loadCoin();
           setInterval(() => loadJobs().catch((error) => {
             document.getElementById('identity').textContent =
               `Unable to refresh requests: ${error.message}`;
           }), 5000);
+          setInterval(() => loadCoin().catch((error) => {
+            document.getElementById('coinMessage').textContent =
+              `Unable to refresh ledger: ${error.message}`;
+          }), 15000);
         } catch (error) {
           if (error.message === 'Authentication required') {
             document.getElementById('loginButton').hidden = false;

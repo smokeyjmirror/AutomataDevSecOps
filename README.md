@@ -119,6 +119,16 @@ item by name or SKU to see its quantity and reorder point, or ask which items
 are low in stock to get suggested reorder quantities. Suggestions are
 informational only; the assistant does not change stock or place orders.
 
+## Orivane demo ledger
+
+The client portal includes a customer-scoped Orivane ledger simulation. Active
+customers start with 100 ORI-SIM demo credits and can transfer credits to other
+active customer accounts. Transfers are recorded in a SHA-256 hash-linked,
+PostgreSQL-backed block history. Twelve named miner agents are displayed as
+simulated participants; blocks are recorded synchronously, with no mining
+computation, external blockchain, wallet connection, or real-value token.
+ORI-SIM credits are for local demonstration only and have no monetary value.
+
 ## Customer demo agent
 
 The `demo-agents` Playwright project exercises the client portal, inventory

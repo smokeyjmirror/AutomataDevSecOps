@@ -35,6 +35,30 @@ CREATE TABLE IF NOT EXISTS inventory_items (
     target_stock INTEGER NOT NULL CHECK (target_stock >= reorder_point)
 );
 
+CREATE TABLE IF NOT EXISTS coin_wallets (
+    client_id INTEGER PRIMARY KEY REFERENCES clients(id),
+    balance NUMERIC(20, 4) NOT NULL DEFAULT 0 CHECK (balance >= 0),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS coin_blocks (
+    height BIGINT PRIMARY KEY CHECK (height >= 0),
+    previous_hash CHAR(64) NOT NULL,
+    block_hash CHAR(64) NOT NULL UNIQUE,
+    miner_id SMALLINT NOT NULL,
+    transactions JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS coin_transfers (
+    id BIGSERIAL PRIMARY KEY,
+    block_height BIGINT REFERENCES coin_blocks(height),
+    sender_client_id INTEGER NOT NULL REFERENCES clients(id),
+    recipient_client_id INTEGER NOT NULL REFERENCES clients(id),
+    amount NUMERIC(20, 4) NOT NULL CHECK (amount > 0),
+    created_at TIMESTAMPTZ NOT NULL
+);
+
 INSERT INTO agents (name, kind, capability, rate_per_hour, status)
 VALUES
     ('Atlas', 'Research Agent', 'Threat intelligence and reconnaissance', 85.00, 'available'),

@@ -2,7 +2,8 @@ import json
 import os
 import secrets
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from functools import wraps
 from typing import Optional
 from urllib.parse import urlsplit
@@ -15,6 +16,7 @@ from flask_cors import CORS
 from kafka import KafkaProducer
 from psycopg2.extras import RealDictCursor
 
+from coin_ledger import MINERS, hash_block
 from inventory_assistant import answer_inventory_query
 from oidc_auth import OIDCConfig
 
@@ -44,6 +46,9 @@ DB_CONFIG = {
     'password': os.environ.get('PGPASSWORD'),
 }
 KAFKA_BOOTSTRAP_SERVERS = os.environ.get('KAFKA_BOOTSTRAP_SERVERS', 'localhost:9092')
+COIN_INITIAL_BALANCE = Decimal('100.0000')
+COIN_MAX_TRANSFER = Decimal('9999999999999999.9999')
+GENESIS_TIMESTAMP = '2026-01-01T00:00:00+00:00'
 
 
 def get_db_connection():
@@ -180,6 +185,39 @@ def initialize_database():
             )
             cur.execute(
                 """
+                CREATE TABLE IF NOT EXISTS coin_wallets (
+                    client_id INTEGER PRIMARY KEY REFERENCES clients(id),
+                    balance NUMERIC(20, 4) NOT NULL DEFAULT 0 CHECK (balance >= 0),
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS coin_blocks (
+                    height BIGINT PRIMARY KEY CHECK (height >= 0),
+                    previous_hash CHAR(64) NOT NULL,
+                    block_hash CHAR(64) NOT NULL UNIQUE,
+                    miner_id SMALLINT NOT NULL,
+                    transactions JSONB NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL
+                );
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS coin_transfers (
+                    id BIGSERIAL PRIMARY KEY,
+                    block_height BIGINT REFERENCES coin_blocks(height),
+                    sender_client_id INTEGER NOT NULL REFERENCES clients(id),
+                    recipient_client_id INTEGER NOT NULL REFERENCES clients(id),
+                    amount NUMERIC(20, 4) NOT NULL CHECK (amount > 0),
+                    created_at TIMESTAMPTZ NOT NULL
+                );
+                """
+            )
+            cur.execute(
+                """
                 INSERT INTO agents (name, kind, capability, rate_per_hour, status)
                 VALUES
                     ('Atlas', 'Research Agent', 'Threat intelligence and reconnaissance', 85.00, 'available'),
@@ -210,6 +248,50 @@ def initialize_database():
                 ON CONFLICT (sku) DO NOTHING;
                 """
             )
+            cur.execute(
+                """
+                INSERT INTO coin_wallets (client_id, balance)
+                SELECT id,
+                       CASE WHEN NOT EXISTS (SELECT 1 FROM coin_blocks)
+                            THEN %s ELSE 0 END
+                FROM clients
+                ON CONFLICT (client_id) DO NOTHING;
+                """,
+                (COIN_INITIAL_BALANCE,),
+            )
+            cur.execute('SELECT height FROM coin_blocks ORDER BY height LIMIT 1;')
+            if cur.fetchone() is None:
+                cur.execute(
+                    'SELECT client_id, balance FROM coin_wallets ORDER BY client_id;'
+                )
+                initial_credits = [
+                    {
+                        'type': 'demo_credit',
+                        'recipient_client_id': row['client_id'],
+                        'amount': str(row['balance']),
+                    }
+                    for row in cur.fetchall()
+                ]
+                genesis = {
+                    'height': 0,
+                    'previous_hash': '0' * 64,
+                    'miner_id': 0,
+                    'transactions': initial_credits,
+                    'created_at': GENESIS_TIMESTAMP,
+                }
+                cur.execute(
+                    """
+                    INSERT INTO coin_blocks
+                        (height, previous_hash, block_hash, miner_id, transactions, created_at)
+                    VALUES (0, %s, %s, 0, %s::jsonb, %s);
+                    """,
+                    (
+                        genesis['previous_hash'],
+                        hash_block(genesis),
+                        json.dumps(initial_credits, sort_keys=True),
+                        GENESIS_TIMESTAMP,
+                    ),
+                )
             conn.commit()
 
 
@@ -374,6 +456,205 @@ def get_inventory():
         with conn.cursor() as cur:
             cur.execute('SELECT * FROM inventory_items ORDER BY name;')
             return jsonify(cur.fetchall()), 200
+
+
+@app.route('/coin', methods=['GET'])
+@require_roles(OIDC.customer_role)
+def get_coin_dashboard():
+    client = get_active_client_for_identity(current_identity())
+    if client is None:
+        return jsonify({'error': 'No active client account matches this identity'}), 403
+
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO coin_wallets (client_id, balance)
+                VALUES (%s, 0)
+                ON CONFLICT (client_id) DO NOTHING;
+                """,
+                (client['id'],),
+            )
+            cur.execute(
+                'SELECT balance FROM coin_wallets WHERE client_id = %s;',
+                (client['id'],),
+            )
+            wallet = cur.fetchone()
+            cur.execute(
+                """
+                SELECT height, previous_hash, block_hash, miner_id, created_at
+                FROM coin_blocks
+                ORDER BY height DESC
+                LIMIT 20;
+                """
+            )
+            blocks = cur.fetchall()
+            cur.execute(
+                """
+                SELECT t.id, t.block_height, t.amount, t.created_at,
+                       CASE WHEN t.sender_client_id = %s THEN 'sent' ELSE 'received' END AS direction,
+                       c.company_name AS counterparty
+                FROM coin_transfers t
+                JOIN clients c
+                  ON c.id = CASE WHEN t.sender_client_id = %s
+                                 THEN t.recipient_client_id ELSE t.sender_client_id END
+                WHERE t.sender_client_id = %s OR t.recipient_client_id = %s
+                ORDER BY t.id DESC
+                LIMIT 20;
+                """,
+                (client['id'], client['id'], client['id'], client['id']),
+            )
+            transfers = cur.fetchall()
+
+    return jsonify({
+        'name': 'Orivane',
+        'symbol': 'ORI-SIM',
+        'simulation': True,
+        'balance': str(wallet['balance']),
+        'miners': MINERS,
+        'blocks': blocks,
+        'transfers': transfers,
+    }), 200
+
+
+@app.route('/coin/transfers', methods=['POST'])
+@require_roles(OIDC.customer_role)
+def create_coin_transfer():
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({'error': 'A JSON object is required'}), 400
+
+    recipient_email = payload.get('recipient_email')
+    if not isinstance(recipient_email, str) or not recipient_email.strip():
+        return jsonify({'error': 'recipient_email must be a non-empty email address'}), 400
+
+    amount_value = payload.get('amount')
+    if isinstance(amount_value, bool) or not isinstance(amount_value, (str, int, float)):
+        return jsonify({'error': 'amount must be a positive number with up to 4 decimal places'}), 400
+    try:
+        amount = Decimal(str(amount_value))
+        if (
+            not amount.is_finite()
+            or amount <= 0
+            or amount > COIN_MAX_TRANSFER
+            or amount != amount.quantize(Decimal('0.0001'))
+        ):
+            raise InvalidOperation
+    except InvalidOperation:
+        return jsonify({'error': 'amount must be a positive number with up to 4 decimal places'}), 400
+
+    sender = get_active_client_for_identity(current_identity())
+    if sender is None:
+        return jsonify({'error': 'No active client account matches this identity'}), 403
+
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id
+                FROM clients
+                WHERE LOWER(contact_email) = %s AND account_status = 'active';
+                """,
+                (recipient_email.strip().lower(),),
+            )
+            recipient = cur.fetchone()
+            if recipient is None or recipient['id'] == sender['id']:
+                return jsonify({'error': 'Recipient must be a different active customer account'}), 400
+
+            for client_id in sorted((sender['id'], recipient['id'])):
+                cur.execute(
+                    """
+                    INSERT INTO coin_wallets (client_id, balance)
+                    VALUES (%s, 0)
+                    ON CONFLICT (client_id) DO NOTHING;
+                    """,
+                    (client_id,),
+                )
+            cur.execute(
+                """
+                SELECT client_id, balance
+                FROM coin_wallets
+                WHERE client_id IN (%s, %s)
+                ORDER BY client_id
+                FOR UPDATE;
+                """,
+                (sender['id'], recipient['id']),
+            )
+            wallets = {row['client_id']: row for row in cur.fetchall()}
+            if amount > wallets[sender['id']]['balance']:
+                return jsonify({'error': 'Insufficient Orivane demo credits'}), 400
+
+            cur.execute(
+                'SELECT height, block_hash FROM coin_blocks ORDER BY height DESC LIMIT 1 FOR UPDATE;'
+            )
+            previous_block = cur.fetchone()
+            if previous_block is None:
+                raise RuntimeError('The Orivane demo ledger has no genesis block')
+
+            height = previous_block['height'] + 1
+            miner_id = ((height - 1) % len(MINERS)) + 1
+            created_at = datetime.now(timezone.utc).isoformat()
+            cur.execute(
+                """
+                INSERT INTO coin_transfers
+                    (sender_client_id, recipient_client_id, amount, created_at)
+                VALUES (%s, %s, %s, %s)
+                RETURNING id;
+                """,
+                (sender['id'], recipient['id'], amount, created_at),
+            )
+            transfer_id = cur.fetchone()['id']
+            transaction = {
+                'id': transfer_id,
+                'sender_client_id': sender['id'],
+                'recipient_client_id': recipient['id'],
+                'amount': format(amount, '.4f'),
+                'created_at': created_at,
+            }
+            block = {
+                'height': height,
+                'previous_hash': previous_block['block_hash'].strip(),
+                'miner_id': miner_id,
+                'transactions': [transaction],
+                'created_at': created_at,
+            }
+            block_hash = hash_block(block)
+            cur.execute(
+                """
+                INSERT INTO coin_blocks
+                    (height, previous_hash, block_hash, miner_id, transactions, created_at)
+                VALUES (%s, %s, %s, %s, %s::jsonb, %s);
+                """,
+                (
+                    height,
+                    block['previous_hash'],
+                    block_hash,
+                    miner_id,
+                    json.dumps(block['transactions'], sort_keys=True),
+                    created_at,
+                ),
+            )
+            cur.execute(
+                'UPDATE coin_transfers SET block_height = %s WHERE id = %s;',
+                (height, transfer_id),
+            )
+            cur.execute(
+                'UPDATE coin_wallets SET balance = balance - %s WHERE client_id = %s;',
+                (amount, sender['id']),
+            )
+            cur.execute(
+                'UPDATE coin_wallets SET balance = balance + %s WHERE client_id = %s;',
+                (amount, recipient['id']),
+            )
+            conn.commit()
+
+    return jsonify({
+        'id': transfer_id,
+        'block_height': height,
+        'block_hash': block_hash,
+        'miner': MINERS[miner_id - 1]['name'],
+        'amount': format(amount, '.4f'),
+    }), 201
 
 
 @app.route('/assistant/chat', methods=['POST'])
